@@ -27,6 +27,21 @@ use tracing::{trace, warn};
 
 struct EventAwait(String, String);
 
+#[derive(Debug, PartialEq, Eq)]
+enum EventDispatchKeyError {
+    MissingEventName,
+    NonStringEventName,
+}
+
+impl std::fmt::Display for EventDispatchKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingEventName => f.write_str("Event-Name is missing"),
+            Self::NonStringEventName => f.write_str("Event-Name is not a string"),
+        }
+    }
+}
+
 /// contains Esl connection with freeswitch
 #[derive(Clone, Debug)]
 pub struct EslConnection {
@@ -262,13 +277,12 @@ impl EslConnection {
                             };
                             let job_uuid = event_body.get("Job-UUID");
 
-                            let Some(name) = event_body
-                                .get("Event-Name")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_owned)
-                            else {
-                                warn!("ESL event-json Event-Name is missing or not a string, discarding event");
-                                continue;
+                            let name = match event_dispatch_key(&event_body) {
+                                Ok(name) => name,
+                                Err(error) => {
+                                    warn!(reason = %error, "discarding ESL event with malformed dispatch key");
+                                    continue;
+                                }
                             };
 
                             event_manager_inner
@@ -631,9 +645,37 @@ fn parse_json_body(body: &str) -> Result<HashMap<String, Value>, EslError> {
     Ok(serde_json::from_str(body)?)
 }
 
+fn event_dispatch_key(
+    event_body: &HashMap<String, Value>,
+) -> Result<String, EventDispatchKeyError> {
+    match event_body.get("Event-Name") {
+        Some(Value::String(name)) => Ok(name.clone()),
+        Some(_) => Err(EventDispatchKeyError::NonStringEventName),
+        None => Err(EventDispatchKeyError::MissingEventName),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_dispatch_key_rejects_missing_event_name() {
+        assert_eq!(
+            event_dispatch_key(&HashMap::new()),
+            Err(EventDispatchKeyError::MissingEventName)
+        );
+    }
+
+    #[test]
+    fn event_dispatch_key_rejects_non_string_event_name() {
+        let event = HashMap::from([("Event-Name".to_string(), serde_json::json!(42))]);
+
+        assert_eq!(
+            event_dispatch_key(&event),
+            Err(EventDispatchKeyError::NonStringEventName)
+        );
+    }
 
     // Value-returning api commands (uuid_getvar, global_getvar, eval, expand)
     // reply with the raw value and no +OK/-ERR prefix and no trailing newline:
