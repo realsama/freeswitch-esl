@@ -262,24 +262,27 @@ impl EslConnection {
                             };
                             let job_uuid = event_body.get("Job-UUID");
 
-                            if event_body.contains_key("Event-Name")
-                                && event_body.contains_key("Unique-ID")
+                            let Some(name) = event_body
+                                .get("Event-Name")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                            else {
+                                warn!("ESL event-json Event-Name is missing or not a string, discarding event");
+                                continue;
+                            };
+
+                            event_manager_inner
+                                .lock()
+                                .await
+                                .trigger_event(name.clone(), &event_body)
+                                .await;
+
+                            if let Some(unique_id) = event_body
+                                .get("Unique-ID")
+                                .and_then(serde_json::Value::as_str)
                             {
-                                let event_name = event_body.get("Event-Name");
-                                let name = event_name.unwrap().as_str().unwrap().to_string();
-                                let unique_id =
-                                    event_body.get("Unique-ID").unwrap().as_str().unwrap();
-
-                                let mut hash = name.clone();
+                                let mut hash = name;
                                 hash.push_str(unique_id);
-
-                                {
-                                    event_manager_inner
-                                        .lock()
-                                        .await
-                                        .trigger_event(name, &event_body)
-                                        .await;
-                                }
 
                                 if let Some(tx) =
                                     inner_wait_for_events_jobs.lock().await.remove(&hash)

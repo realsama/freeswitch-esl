@@ -147,6 +147,25 @@ async fn mock_test_server() -> Result<(JoinHandle<()>, SocketAddr)> {
                                 continue;
                             }
 
+                            if data_string == "api trigger_callcenter" {
+                                let body = r#"{"Event-Name":"CUSTOM","Event-Subclass":"callcenter::info","CC-Action":"bridge-agent-start"}"#;
+                                let event = format!(
+                                    "Content-Length: {}\nContent-Type: text/event-json\n\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let reply =
+                                    "Content-Type: api/response\nContent-Length: 14\n\n+OK [Success]\n\n";
+                                if socket.write_all(event.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                if socket.write_all(reply.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                received_data.drain(0..=index + 1);
+                                continue;
+                            }
+
                             let response_text = match data_string.as_ref() {
                             "auth ClueCon" => {
                                 "Content-Type: command/reply\nReply-Text: +OK accepted\n\n"
@@ -450,6 +469,43 @@ async fn reader_survives_malformed_event_json_body() -> Result<()> {
     let response = inbound.api("reloadxml").await;
     assert_eq!(Ok("[Success]".into()), response);
     assert!(inbound.connected());
+    Ok(())
+}
+
+#[tokio::test]
+#[timeout(5000)]
+async fn dispatches_callcenter_custom_event_without_unique_id() -> Result<()> {
+    let (_, addr) = mock_test_server().await?;
+    let stream = TcpStream::connect(addr).await?;
+    let inbound = Esl::inbound(stream, "ClueCon").await?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+    inbound
+        .bind_event(
+            "CUSTOM".to_string(),
+            freeswitch_esl::EventHandler::new(Box::new(move |body| {
+                let tx = tx.clone();
+                let body = body.clone();
+                Box::pin(async move {
+                    tx.send(body).expect("test receiver must remain available");
+                })
+            })),
+        )
+        .await;
+
+    assert_eq!(
+        Ok("[Success]".into()),
+        inbound.api("trigger_callcenter").await
+    );
+    let event = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("event channel closed"))?;
+
+    assert_eq!(
+        Some(&serde_json::Value::String("callcenter::info".to_string())),
+        event.get("Event-Subclass")
+    );
+    assert!(!event.contains_key("Unique-ID"));
     Ok(())
 }
 
